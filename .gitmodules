@@ -1,0 +1,3 @@
+[submodule "packages/repo-scripts"]
+	path = packages/repo-scripts
+	url = https://github.com/jayanta-debnath/repo-scripts.git
