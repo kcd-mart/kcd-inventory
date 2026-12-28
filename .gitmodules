@@ -1,3 +1,6 @@
 [submodule "packages/repo-scripts"]
 	path = packages/repo-scripts
 	url = https://github.com/jayanta-debnath/repo-scripts.git
+[submodule "packages/python_kit"]
+	path = packages/python_kit
+	url = https://github.com/jayanta-debnath/python-kit.git
