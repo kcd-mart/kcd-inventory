@@ -1,5 +1,12 @@
+import tomllib
+from gdrive_helper import GDriveHelper
+
+
 def main():
-  print("I am here")
+    gdrive_helper = GDriveHelper()
+    var = gdrive_helper.get_folder_contents()
+    print(var)
+
 
 if __name__ == "__main__":
-  main()
+    main()
