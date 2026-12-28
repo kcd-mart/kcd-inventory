@@ -1,0 +1,15 @@
+{
+    "2.0.0": {
+        "features": [
+            "gdrive list folders",
+            "move gdrive helper to submodule",
+            "parse gdrive folder",
+            "concurrency",
+            "download images",
+            "fetch data from LLM",
+            "progressbar",
+            "fill database"
+        ],
+        "fixes": []
+    }
+}

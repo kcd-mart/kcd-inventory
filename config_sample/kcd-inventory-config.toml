@@ -1,0 +1,23 @@
+gdrive_folder = ""
+inventory_fields = ""
+    "barcode",
+    "item_name",
+    "category",
+    "brand",
+    "description",
+    "unit",
+    "mrp",
+    "hsn_code",
+    "gst_rate",
+    "opening_stock",
+    "purchase_price",
+    "sale_price",
+    "min_stock_level",
+    "tax_type",
+    "batch_no",
+    "mfg_date",
+    "expiry_date",
+    "size",
+    "colour",
+    "model_no",
+]
