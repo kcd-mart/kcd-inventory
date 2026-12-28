@@ -8,6 +8,7 @@ from typing import Any, Optional
 from ollama import chat
 from pydantic import create_model
 from tqdm import tqdm
+import sqlite3
 
 
 class Main:
@@ -17,6 +18,7 @@ class Main:
             self.config = tomllib.load(f)
         self.gdrive_helper = GDriveHelper()
         self.products = {}
+        self.rootdir = Path(__file__).resolve().parent.parent
 
     def _download_product_images(self, product):
         dest_path = self._product_image_path(product)
@@ -52,6 +54,7 @@ class Main:
             "- Use the exact barcode provided for the 'barcode' field.\n"
             "- If a field cannot be determined from the image, return null.\n"
             "- For 'item_name', combine Brand + Product Name + Variant/Size.\n"
+            "- Do not include price in the item_name.\n"
             "- Leave business-only fields (opening_stock, purchase_price, sale_price, min_stock_level) as null \n"
             "- Return strictly as JSON."
         )
@@ -81,6 +84,72 @@ class Main:
         if "barcode" in inventory_fields:
             product_info["barcode"] = barcode
         return product_info
+
+    def _store_product_info_to_db(self):
+        inventory_fields: list[str] = self.config["inventory_fields"]
+        if "barcode" not in inventory_fields:
+            raise ValueError("'barcode' must be included in inventory_fields.")
+        if len(inventory_fields) != len(set(inventory_fields)):
+            raise ValueError("inventory_fields must not contain duplicate field names.")
+        if any(not field.strip() for field in inventory_fields):
+            raise ValueError("inventory_fields must not contain empty field names.")
+
+        def quote_identifier(identifier: str) -> str:
+            return '"' + identifier.replace('"', '""') + '"'
+
+        build_dir = self.rootdir / "build"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(build_dir / "kcd_inventory.db")
+        try:
+            with conn:
+                cur = conn.cursor()
+                columns = ", ".join(
+                    f"{quote_identifier(field)} "
+                    f"{'TEXT PRIMARY KEY' if field == 'barcode' else 'TEXT'}"
+                    for field in inventory_fields
+                )
+                cur.execute(f"CREATE TABLE IF NOT EXISTS products ({columns})")
+
+                existing_fields = {
+                    row[1] for row in cur.execute("PRAGMA table_info(products)")
+                }
+                for field in inventory_fields:
+                    if field not in existing_fields:
+                        cur.execute(
+                            f"ALTER TABLE products "
+                            f"ADD COLUMN {quote_identifier(field)} TEXT"
+                        )
+
+                quoted_fields = ", ".join(
+                    quote_identifier(field) for field in inventory_fields
+                )
+                placeholders = ", ".join("?" for _ in inventory_fields)
+                update_fields = [
+                    field for field in inventory_fields if field != "barcode"
+                ]
+                if update_fields:
+                    conflict_action = "DO UPDATE SET " + ", ".join(
+                        f"{quote_identifier(field)} = "
+                        f"excluded.{quote_identifier(field)}"
+                        for field in update_fields
+                    )
+                else:
+                    conflict_action = "DO NOTHING"
+
+                upsert_sql = (
+                    f"INSERT INTO products ({quoted_fields}) "
+                    f"VALUES ({placeholders}) "
+                    f"ON CONFLICT({quote_identifier('barcode')}) {conflict_action}"
+                )
+                cur.executemany(
+                    upsert_sql,
+                    [
+                        tuple(product[field] for field in inventory_fields)
+                        for product in self.products.values()
+                    ],
+                )
+        finally:
+            conn.close()
 
     def run(self):
         # download the list of products
@@ -112,7 +181,6 @@ class Main:
                     print(f"\nDownload failed: {e}")
                     executor.shutdown(wait=False, cancel_futures=True)
                     sys.exit(1)
-            print("All downloads are completed.")
 
         # fetch all product info from LLM
         for barcode, product in tqdm(
@@ -123,6 +191,9 @@ class Main:
         ):
             info = self._fetch_product_info(barcode, product)
             product.update(info)
+
+        # store into a database
+        self._store_product_info_to_db()
 
 
 if __name__ == "__main__":
