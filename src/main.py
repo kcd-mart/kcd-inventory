@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Optional
 from ollama import chat
 from pydantic import create_model
+from tqdm import tqdm
 
 
 class Main:
@@ -16,7 +17,6 @@ class Main:
             self.config = tomllib.load(f)
         self.gdrive_helper = GDriveHelper()
         self.products = {}
-        self.cnt_downloaded_images = 0
 
     def _download_product_images(self, product):
         dest_path = self._product_image_path(product)
@@ -50,7 +50,7 @@ class Main:
             f"Barcode: {barcode}\n\n"
             "Rules:\n"
             "- Use the exact barcode provided for the 'barcode' field.\n"
-            "- If a field cannot be determined from the methods, return null.\n"
+            "- If a field cannot be determined from the image, return null.\n"
             "- For 'item_name', combine Brand + Product Name + Variant/Size.\n"
             "- Leave business-only fields (opening_stock, purchase_price, sale_price, min_stock_level) as null \n"
             "- Return strictly as JSON."
@@ -100,21 +100,29 @@ class Main:
             ]
 
             # Process results as soon as each finishes
-            for future in as_completed(futures):
+            for future in tqdm(
+                as_completed(futures),
+                total=len(futures),
+                desc="Downloading images",
+                unit="img",
+            ):
                 try:
                     future.result()
-                    self.cnt_downloaded_images += 1
                 except Exception as e:
-                    print(f"Download failed: {e}")
+                    print(f"\nDownload failed: {e}")
                     executor.shutdown(wait=False, cancel_futures=True)
                     sys.exit(1)
             print("All downloads are completed.")
 
         # fetch all product info from LLM
-        for barcode, product in self.products.items():
+        for barcode, product in tqdm(
+            self.products.items(),
+            total=len(self.products),
+            desc="Extracting product info",
+            unit="prod",
+        ):
             info = self._fetch_product_info(barcode, product)
             product.update(info)
-            print(info)
 
 
 if __name__ == "__main__":
