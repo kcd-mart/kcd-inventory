@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -163,6 +164,54 @@ class Main:
         elif "barcode" in self.inventory_fields:
             product_info["barcode"] = barcode
         return product_info
+
+    def _guess_sale_price(self, barcode: str, product: dict[str, Any]) -> str:
+        PriceSchema = create_model("GuessedSalePriceSchema", sale_price=(str, ...))
+        facts = {
+            field: product.get(field)
+            for field in ("Item name*", "Category", "Brand", "Description")
+            if product.get(field)
+        }
+        prompt = (
+            "Estimate the current Indian retail MRP in INR for this exact product "
+            "and package using your product knowledge. Return one numeric amount "
+            "only, without a currency symbol or explanation, in sale_price. "
+            f"Product details: {json.dumps(facts, ensure_ascii=False)}; "
+            f"barcode: {barcode}"
+        )
+        front_path = self._product_file_path(product["files"]["front"])
+        result = self._call_model(prompt, PriceSchema, [front_path])
+        value = result.get("sale_price")
+        if not isinstance(value, str):
+            raise ValueError(
+                f"Ollama returned an invalid sale price for barcode {barcode}."
+            )
+
+        price_text = value.strip()
+        if price_text.startswith("{") and price_text.endswith("}"):
+            price_text = price_text[1:-1].strip()
+        price_text = re.sub(
+            r"^(?:\u20b9|INR|Rs\.?)\s*", "", price_text, flags=re.IGNORECASE
+        ).replace(",", "")
+        try:
+            price = float(price_text)
+        except ValueError:
+            raise ValueError(
+                f"Ollama returned an invalid sale price for barcode {barcode}: "
+                f"{value!r}."
+            ) from None
+        if not math.isfinite(price) or price <= 0:
+            raise ValueError(
+                f"Ollama returned a non-positive sale price for barcode {barcode}: "
+                f"{value!r}."
+            )
+
+        guessed_price = f"{price:g}"
+        print(
+            f"MRP guessed from LLM for barcode {barcode} "
+            f"({facts.get('Item name*', 'unknown product')}): {guessed_price}"
+        )
+        return guessed_price
 
     def _read_opening_stock(self, product: dict[str, Any]) -> str:
         details_path = self._product_file_path(product["files"]["details"])
@@ -461,6 +510,12 @@ class Main:
         ):
             info = self._fetch_product_info(barcode, product)
             product.update(info)
+            if (
+                "Sale price" in self.inventory_fields
+                and product["files"].get("mrp") is not None
+                and not product.get("Sale price")
+            ):
+                product["Sale price"] = self._guess_sale_price(barcode, product)
             if "Opening stock quantity" in self.inventory_fields:
                 product["Opening stock quantity"] = self._read_opening_stock(product)
 
