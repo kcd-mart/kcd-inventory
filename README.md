@@ -25,7 +25,7 @@ subfolder.
 ## Build
 
 ```bash
-python src/main.py
+./run.sh
 ```
 
 
