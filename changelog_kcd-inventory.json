@@ -1,4 +1,12 @@
 {
+    "2.2.0": {
+        "features": [
+            "update product information handling to use Excel instead of database",
+            "enhance product file handling and add HSN/GST resolution logic",
+            "implement sale price estimation for products using LLM"
+        ],
+        "fixes": []
+    },
     "2.0.0": {
         "features": [
             "gdrive list folders",
