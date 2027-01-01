@@ -19,8 +19,15 @@ Fill the config directory with the following files:
 You can take reference configuration from config_sample folder
 
 Share the configured Google Drive folder with the service account as an editor.
-After downloading, the script moves incoming product files into its `downloaded`
-subfolder.
+After downloading, the script moves every top-level incoming file into its
+`downloaded` subfolder.
+LLM-guessed MRP values are recorded in `build/guesswork.log`; HSN and Tax Rate
+are intentionally left blank for now. The script prints the log path at the end
+when the run has entries.
+`run.sh` requests a 16K Ollama context per API call and applies repetition
+penalties. Override the context with `KCD_INVENTORY_OLLAMA_NUM_CTX` if needed.
+Check the loaded context with `ollama ps`; `ollama show --verbose qwen3.5:9b`
+shows the model's maximum context size.
 
 ## Build
 

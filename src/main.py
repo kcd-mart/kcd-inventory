@@ -1,12 +1,10 @@
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
 import tomllib
-from urllib.error import URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 from packages.python_kit.gdrive_helper import GDriveHelper
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Optional
@@ -16,15 +14,22 @@ from tqdm import tqdm
 import openpyxl
 
 
-class Main:
+class SalePriceValueSchema(BaseModel):
+    value: str | float
 
-    GST_LOOKUP_URL = "https://hsncodefinder.app/api/search.php"
+
+class GuessedSalePriceSchema(BaseModel):
+    sale_price: str | float | SalePriceValueSchema
+
+
+class Main:
 
     def __init__(self):
         with open("config/kcd-inventory-config.toml", "rb") as f:
             self.config = tomllib.load(f)
         self.gdrive_helper = GDriveHelper()
         self.products: dict[str, dict[str, Any]] = {}
+        self._guesswork_log_entries: list[str] = []
         self.rootdir = Path(__file__).resolve().parent.parent
         self.product_info_prompt_template = (
             self.rootdir / "config" / "product_info_prompt.txt"
@@ -103,6 +108,20 @@ class Main:
             raise ValueError("Excel template contains duplicate column headers.")
         return fields
 
+    def _record_guesswork(self, entry: str) -> None:
+        self._guesswork_log_entries.append(entry)
+
+    def _write_guesswork_log(self) -> None:
+        log_path = self.rootdir / "build" / "guesswork.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            "\n".join(self._guesswork_log_entries)
+            + ("\n" if self._guesswork_log_entries else ""),
+            encoding="utf-8",
+        )
+        if self._guesswork_log_entries:
+            print(f"Guesswork details written to {log_path}")
+
     def _call_model(
         self,
         prompt: str,
@@ -116,7 +135,12 @@ class Main:
             model="qwen3.5:9b",
             messages=[message],
             format=response_schema.model_json_schema(),
-            options={"temperature": 0},
+            options={
+                "temperature": 0,
+                "num_ctx": int(os.environ.get("KCD_INVENTORY_OLLAMA_NUM_CTX", "16384")),
+                "repeat_penalty": 1.1,
+                "repeat_last_n": 64,
+            },
             think=False,
         )
         if response.message.content is None:
@@ -146,7 +170,9 @@ class Main:
             images.append(mrp_path)
 
         field_definitions: dict[str, Any] = {
-            field: (Optional[str], ...) for field in self.inventory_fields
+            field: (Optional[str], ...)
+            for field in self.inventory_fields
+            if field not in {"HSN", "Tax Rate"}
         }
         ProductSchema = create_model("ProductSchema", **field_definitions)
         prompt = self.product_info_prompt_template.format(barcode=barcode)
@@ -166,7 +192,6 @@ class Main:
         return product_info
 
     def _guess_sale_price(self, barcode: str, product: dict[str, Any]) -> str:
-        PriceSchema = create_model("GuessedSalePriceSchema", sale_price=(str, ...))
         facts = {
             field: product.get(field)
             for field in ("Item name*", "Category", "Brand", "Description")
@@ -180,16 +205,29 @@ class Main:
             f"barcode: {barcode}"
         )
         front_path = self._product_file_path(product["files"]["front"])
-        result = self._call_model(prompt, PriceSchema, [front_path])
+        result = self._call_model(prompt, GuessedSalePriceSchema, [front_path])
         value = result.get("sale_price")
-        if not isinstance(value, str):
+        if isinstance(value, dict):
+            value = value.get("value")
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
             raise ValueError(
                 f"Ollama returned an invalid sale price for barcode {barcode}."
             )
 
-        price_text = value.strip()
+        price_text = str(value).strip()
         if price_text.startswith("{") and price_text.endswith("}"):
-            price_text = price_text[1:-1].strip()
+            try:
+                wrapped_price = json.loads(price_text)
+            except json.JSONDecodeError:
+                wrapped_price = None
+            if isinstance(wrapped_price, dict) and "value" in wrapped_price:
+                wrapped_price = wrapped_price["value"]
+                if isinstance(wrapped_price, (str, int, float)) and not isinstance(
+                    wrapped_price, bool
+                ):
+                    price_text = str(wrapped_price).strip()
+            else:
+                price_text = price_text[1:-1].strip()
         price_text = re.sub(
             r"^(?:\u20b9|INR|Rs\.?)\s*", "", price_text, flags=re.IGNORECASE
         ).replace(",", "")
@@ -207,7 +245,7 @@ class Main:
             )
 
         guessed_price = f"{price:g}"
-        print(
+        self._record_guesswork(
             f"MRP guessed from LLM for barcode {barcode} "
             f"({facts.get('Item name*', 'unknown product')}): {guessed_price}"
         )
@@ -227,175 +265,6 @@ class Main:
                 f"Expected exactly one non-empty count field in {details_path}."
             )
         return count_values[0]
-
-    def _fetch_invoice_details(
-        self, barcode: str, product: dict[str, Any]
-    ) -> Optional[dict[str, Optional[str]]]:
-        invoice_file = product["files"].get("invoice")
-        if invoice_file is None:
-            return None
-
-        invoice_path = self._product_file_path(invoice_file)
-        if not invoice_path.exists():
-            raise FileNotFoundError(f"Invoice image not found: {invoice_path}")
-        product_name = product.get("Item name*") or "unknown product"
-        prompt = (
-            "Read the attached invoice and identify the line for the product shown "
-            f"in the other image (barcode {barcode}; product: {product_name}). "
-            "Return its HSN code exactly as printed and the invoice line description. "
-            "If the HSN cannot be read, use null. Do not infer an HSN."
-        )
-        InvoiceSchema = create_model(
-            "InvoiceSchema",
-            invoice_description=(Optional[str], ...),
-            hsn=(Optional[str], ...),
-        )
-        return self._call_model(
-            prompt,
-            InvoiceSchema,
-            [
-                self._product_file_path(product["files"]["front"]),
-                invoice_path,
-            ],
-        )
-
-    def _normalize_hsn(self, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        digits = re.sub(r"\D", "", value)
-        return digits if len(digits) in {2, 4, 6, 8} else None
-
-    def _find_hsn_in_other_invoices(
-        self,
-        product: dict[str, Any],
-        invoice_records: list[dict[str, str]],
-    ) -> Optional[str]:
-        if not invoice_records:
-            return None
-
-        TargetSchema = create_model("TargetHSNSchema", hsn=(Optional[str], ...))
-        candidate_text = "\n".join(
-            f"- Description: {record['description']}; HSN: {record['hsn']}"
-            for record in invoice_records
-        )
-        target = {
-            field: product.get(field)
-            for field in ("Item name*", "Category")
-            if product.get(field)
-        }
-        prompt = (
-            "Find an invoice entry below for the same exact product as the target. "
-            "Brand, variant, and size must match; do not match merely by category. "
-            "Return the HSN from that entry only when the match is clear; otherwise "
-            "return null.\n"
-            f"Target product: {json.dumps(target, ensure_ascii=False)}\n"
-            f"Invoice entries:\n{candidate_text}"
-        )
-        result = self._call_model(prompt, TargetSchema)
-        hsn = self._normalize_hsn(result.get("hsn"))
-        allowed_hsns = {record["hsn"] for record in invoice_records}
-        return hsn if hsn in allowed_hsns else None
-
-    def _guess_hsn_from_product(self, barcode: str, product: dict[str, Any]) -> str:
-        GuessSchema = create_model("GuessedHSNSchema", hsn=(Optional[str], ...))
-        facts = {
-            field: product.get(field)
-            for field in ("Item name*", "Category", "Brand", "Description")
-            if product.get(field)
-        }
-        prompt = (
-            "Using your product-classification knowledge, provide the most likely "
-            "Indian HSN code for this product. Return only a 2, 4, 6, or 8 digit "
-            "HSN code in the hsn field, or null if no useful classification is "
-            f"possible. Product: {json.dumps(facts, ensure_ascii=False)}"
-        )
-        result = self._call_model(prompt, GuessSchema)
-        hsn = self._normalize_hsn(result.get("hsn"))
-        if hsn is None:
-            raise ValueError(f"Ollama could not provide a valid HSN for {barcode}.")
-        print(
-            f"HSN guessed from LLM for barcode {barcode} "
-            f"({facts.get('Item name*', 'unknown product')}): {hsn}"
-        )
-        return hsn
-
-    def _fetch_gst_rate(self, hsn: str) -> str:
-        query = urlencode({"type": "hsn", "q": hsn, "limit": 200})
-        request = Request(
-            f"{self.GST_LOOKUP_URL}?{query}",
-            headers={"User-Agent": "kcd-inventory/1.0"},
-        )
-        with urlopen(request, timeout=15) as response:
-            data = json.load(response)
-
-        if not isinstance(data, dict):
-            raise ValueError(f"GST lookup returned an invalid response for HSN {hsn}.")
-        matches = data.get("matches")
-        if not isinstance(matches, list):
-            raise ValueError(f"GST lookup returned no HSN matches for {hsn}.")
-        match = next(
-            (
-                item
-                for item in matches
-                if isinstance(item, dict) and str(item.get("c")) == hsn
-            ),
-            None,
-        )
-        if match is None:
-            raise ValueError(f"GST lookup returned no exact HSN match for {hsn}.")
-
-        rates = match.get("g")
-        if not isinstance(rates, list) or not rates:
-            raise ValueError(f"GST lookup returned no tax rates for HSN {hsn}.")
-        rate_values: set[str] = set()
-        for rate in rates:
-            if not isinstance(rate, dict) or rate.get("rate") is None:
-                continue
-            try:
-                numeric_rate = float(rate["rate"])
-            except (TypeError, ValueError):
-                continue
-            rate_values.add(f"{numeric_rate:g}%")
-        if not rate_values:
-            raise ValueError(f"GST lookup returned no usable tax rates for HSN {hsn}.")
-        return ", ".join(sorted(rate_values, key=lambda value: float(value[:-1])))
-
-    def _guess_gst_rate(self, barcode: str, hsn: str, product: dict[str, Any]) -> str:
-        TaxRateSchema = create_model("GuessedTaxRateSchema", tax_rate=(str, ...))
-        facts = {
-            field: product.get(field)
-            for field in ("Item name*", "Category", "Brand", "Description")
-            if product.get(field)
-        }
-        prompt = (
-            "Estimate the most likely GST rate applicable in India for this product "
-            "and HSN code using your knowledge of Indian GST classifications. Return "
-            "one numeric percentage only (without the percent sign) in tax_rate; "
-            "do not return a range or explanation. Product: "
-            f"{json.dumps(facts, ensure_ascii=False)}; HSN: {hsn}"
-        )
-        result = self._call_model(prompt, TaxRateSchema)
-        value = result.get("tax_rate")
-        if not isinstance(value, str):
-            raise ValueError(f"Ollama returned an invalid GST rate for HSN {hsn}.")
-        rate_text = value.strip()
-        if rate_text.startswith("{") and rate_text.endswith("}"):
-            rate_text = rate_text[1:-1].strip()
-        try:
-            rate = float(rate_text.removesuffix("%").strip())
-        except ValueError:
-            raise ValueError(
-                f"Ollama returned an invalid GST rate for HSN {hsn}: {value!r}."
-            ) from None
-        if not 0 <= rate <= 100:
-            raise ValueError(f"Ollama returned an out-of-range GST rate: {value!r}.")
-
-        guessed_rate = f"{rate:g}%"
-        print(
-            f"GST rate guessed from LLM for barcode {barcode} "
-            f"(HSN {hsn}): {guessed_rate}"
-        )
-        return guessed_rate
 
     def _store_product_info_to_excel(self):
         build_dir = self.rootdir / "build"
@@ -417,6 +286,7 @@ class Main:
             wb.close()
 
     def run(self):
+        self._guesswork_log_entries.clear()
         downloaded_folder_id = self.gdrive_helper.get_or_create_subfolder("downloaded")
         incoming_files = [
             drive_file
@@ -452,12 +322,10 @@ class Main:
         drive_files = [
             drive_file
             for product in self.products.values()
-            for drive_file in product["files"].values()
+            for file_type, drive_file in product["files"].items()
+            if file_type != "invoice"
         ]
-        incoming_ids = {drive_file["id"] for drive_file in incoming_files}
-        files_to_move = [
-            drive_file for drive_file in drive_files if drive_file["id"] in incoming_ids
-        ]
+        files_to_move = incoming_files
 
         with ThreadPoolExecutor(max_workers=16) as executor:
             futures = [
@@ -510,6 +378,9 @@ class Main:
         ):
             info = self._fetch_product_info(barcode, product)
             product.update(info)
+            for field in ("HSN", "Tax Rate"):
+                if field in self.inventory_fields:
+                    product[field] = None
             if (
                 "Sale price" in self.inventory_fields
                 and product["files"].get("mrp") is not None
@@ -519,52 +390,9 @@ class Main:
             if "Opening stock quantity" in self.inventory_fields:
                 product["Opening stock quantity"] = self._read_opening_stock(product)
 
-        invoice_records: list[dict[str, str]] = []
-        for barcode, product in tqdm(
-            self.products.items(),
-            total=len(self.products),
-            desc="Reading invoice HSN",
-            unit="prod",
-        ):
-            invoice_details = self._fetch_invoice_details(barcode, product)
-            if invoice_details is None:
-                continue
-            hsn = self._normalize_hsn(invoice_details.get("hsn"))
-            product["_invoice_hsn"] = hsn
-            if hsn is not None:
-                invoice_records.append(
-                    {
-                        "description": (
-                            invoice_details.get("invoice_description")
-                            or product.get("Item name*")
-                            or "unknown product"
-                        ),
-                        "hsn": hsn,
-                    }
-                )
-
-        for barcode, product in tqdm(
-            self.products.items(),
-            total=len(self.products),
-            desc="Resolving HSN and GST",
-            unit="prod",
-        ):
-            hsn = product.get("_invoice_hsn")
-            if hsn is None:
-                hsn = self._find_hsn_in_other_invoices(product, invoice_records)
-            if hsn is None:
-                hsn = self._guess_hsn_from_product(barcode, product)
-            product["HSN"] = hsn
-
-            if "Tax Rate" in self.inventory_fields:
-                try:
-                    product["Tax Rate"] = self._fetch_gst_rate(hsn)
-                except (URLError, TimeoutError, OSError, ValueError) as error:
-                    print(f"GST lookup failed for HSN {hsn} ({barcode}): {error}")
-                    product["Tax Rate"] = self._guess_gst_rate(barcode, hsn, product)
-
         # store into an Excel file
         self._store_product_info_to_excel()
+        self._write_guesswork_log()
 
 
 if __name__ == "__main__":
