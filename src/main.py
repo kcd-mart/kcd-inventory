@@ -8,7 +8,7 @@ from typing import Any, Optional
 from ollama import chat
 from pydantic import create_model
 from tqdm import tqdm
-import sqlite3
+import openpyxl
 
 
 class Main:
@@ -19,6 +19,34 @@ class Main:
         self.gdrive_helper = GDriveHelper()
         self.products = {}
         self.rootdir = Path(__file__).resolve().parent.parent
+        self.product_info_prompt_template = (
+            self.rootdir / "config" / "product_info_prompt.txt"
+        ).read_text(encoding="utf-8")
+        self.excel_template_path = self.rootdir / "config" / "excel_template.xlsx"
+        self.inventory_fields = self._load_excel_fields()
+
+    def _load_excel_fields(self) -> list[str]:
+        if not self.excel_template_path.exists():
+            raise FileNotFoundError(
+                f"Excel template not found: {self.excel_template_path}"
+            )
+        wb = openpyxl.load_workbook(self.excel_template_path, read_only=True)
+        try:
+            ws = wb.active
+            if ws is None:
+                raise ValueError("Excel template has no active worksheet.")
+            fields: list[str] = []
+            for cell in ws[1]:
+                if cell.value is None or not str(cell.value).strip():
+                    break
+                fields.append(str(cell.value).strip())
+        finally:
+            wb.close()
+        if not fields:
+            raise ValueError("Excel template header row (row 1) is empty.")
+        if len(fields) != len(set(fields)):
+            raise ValueError("Excel template contains duplicate column headers.")
+        return fields
 
     def _download_product_images(self, product):
         dest_path = self._product_image_path(product)
@@ -39,25 +67,14 @@ class Main:
         if not image_path.exists():
             raise FileNotFoundError(f"Image not found: {image_path}")
 
-        inventory_fields: list[str] = self.config["inventory_fields"]
+        inventory_fields = self.inventory_fields
 
         field_definitions: dict[str, Any] = {
-            field: (Optional[str], None) for field in inventory_fields
+            field: (Optional[str], ...) for field in inventory_fields
         }
         ProductSchema = create_model("ProductSchema", **field_definitions)
 
-        prompt = (
-            "You are an Indian retail inventory assistant for KCD Mart. "
-            "Extract product details from this package image and barcode.\n"
-            f"Barcode: {barcode}\n\n"
-            "Rules:\n"
-            "- Use the exact barcode provided for the 'barcode' field.\n"
-            "- If a field cannot be determined from the image, return null.\n"
-            "- For 'item_name', combine Brand + Product Name + Variant/Size.\n"
-            "- Do not include price in the item_name.\n"
-            "- Leave business-only fields (opening_stock, purchase_price, sale_price, min_stock_level) as null \n"
-            "- Return strictly as JSON."
-        )
+        prompt = self.product_info_prompt_template.format(barcode=barcode)
 
         response = chat(
             model="qwen3.5:9b",
@@ -81,75 +98,33 @@ class Main:
         product_info = ProductSchema.model_validate_json(
             response.message.content
         ).model_dump()
-        if "barcode" in inventory_fields:
+        for key, value in product_info.items():
+            if isinstance(value, str) and value.strip().lower() == "null":
+                product_info[key] = None
+        if "Item code" in inventory_fields:
+            product_info["Item code"] = barcode
+        elif "barcode" in inventory_fields:
             product_info["barcode"] = barcode
         return product_info
 
-    def _store_product_info_to_db(self):
-        inventory_fields: list[str] = self.config["inventory_fields"]
-        if "barcode" not in inventory_fields:
-            raise ValueError("'barcode' must be included in inventory_fields.")
-        if len(inventory_fields) != len(set(inventory_fields)):
-            raise ValueError("inventory_fields must not contain duplicate field names.")
-        if any(not field.strip() for field in inventory_fields):
-            raise ValueError("inventory_fields must not contain empty field names.")
-
-        def quote_identifier(identifier: str) -> str:
-            return '"' + identifier.replace('"', '""') + '"'
-
+    def _store_product_info_to_excel(self):
         build_dir = self.rootdir / "build"
         build_dir.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(build_dir / "kcd_inventory.db")
+        output_path = build_dir / "kcd_inventory.xlsx"
+
+        wb = openpyxl.load_workbook(self.excel_template_path)
         try:
-            with conn:
-                cur = conn.cursor()
-                columns = ", ".join(
-                    f"{quote_identifier(field)} "
-                    f"{'TEXT PRIMARY KEY' if field == 'barcode' else 'TEXT'}"
-                    for field in inventory_fields
-                )
-                cur.execute(f"CREATE TABLE IF NOT EXISTS products ({columns})")
+            ws = wb.active
+            if ws is None:
+                raise ValueError("Excel template has no active worksheet.")
 
-                existing_fields = {
-                    row[1] for row in cur.execute("PRAGMA table_info(products)")
-                }
-                for field in inventory_fields:
-                    if field not in existing_fields:
-                        cur.execute(
-                            f"ALTER TABLE products "
-                            f"ADD COLUMN {quote_identifier(field)} TEXT"
-                        )
+            for row_idx, product in enumerate(self.products.values(), start=2):
+                for col_idx, field in enumerate(self.inventory_fields, start=1):
+                    ws.cell(row=row_idx, column=col_idx, value=product.get(field))
 
-                quoted_fields = ", ".join(
-                    quote_identifier(field) for field in inventory_fields
-                )
-                placeholders = ", ".join("?" for _ in inventory_fields)
-                update_fields = [
-                    field for field in inventory_fields if field != "barcode"
-                ]
-                if update_fields:
-                    conflict_action = "DO UPDATE SET " + ", ".join(
-                        f"{quote_identifier(field)} = "
-                        f"excluded.{quote_identifier(field)}"
-                        for field in update_fields
-                    )
-                else:
-                    conflict_action = "DO NOTHING"
-
-                upsert_sql = (
-                    f"INSERT INTO products ({quoted_fields}) "
-                    f"VALUES ({placeholders}) "
-                    f"ON CONFLICT({quote_identifier('barcode')}) {conflict_action}"
-                )
-                cur.executemany(
-                    upsert_sql,
-                    [
-                        tuple(product[field] for field in inventory_fields)
-                        for product in self.products.values()
-                    ],
-                )
+            wb.save(output_path)
         finally:
-            conn.close()
+            wb.close()
 
     def run(self):
         # download the list of products
@@ -192,8 +167,8 @@ class Main:
             info = self._fetch_product_info(barcode, product)
             product.update(info)
 
-        # store into a database
-        self._store_product_info_to_db()
+        # store into an Excel file
+        self._store_product_info_to_excel()
 
 
 if __name__ == "__main__":
