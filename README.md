@@ -18,6 +18,10 @@ Fill the config directory with the following files:
 
 You can take reference configuration from config_sample folder
 
+Share the configured Google Drive folder with the service account as an editor.
+After downloading, the script moves incoming product files into its `downloaded`
+subfolder.
+
 ## Build
 
 ```bash
